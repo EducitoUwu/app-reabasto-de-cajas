@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+
+# Datos de operación (nombres de operarios): no subir al repositorio
+*.csv
+*.pdf
