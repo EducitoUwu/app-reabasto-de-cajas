@@ -4,3 +4,15 @@ __pycache__/
 # Datos de operación (nombres de operarios): no subir al repositorio
 *.csv
 *.pdf
+datos/
+
+# Credenciales de Google
+.streamlit/secrets.toml
+
+# Archivos de bloqueo de LibreOffice/Excel y planillas con datos reales
+.~lock.*
+~$*
+Planilla Reabasto cajas prueba.xlsm
+
+# Claves de Google (cuenta de servicio): NUNCA al repositorio
+*.json

@@ -2,3 +2,4 @@ streamlit>=1.68
 pandas
 openpyxl
 tzdata
+gspread>=6

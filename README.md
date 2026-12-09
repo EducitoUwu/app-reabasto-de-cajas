@@ -7,6 +7,12 @@ Página en Streamlit que reemplaza los dos botones de la planilla `Planilla Reab
    Se puede bajar el resultado en Excel.
 2. **Imprimir**: abre el cuadro de impresión con una hoja de ruta por operario, ordenada por
    secuencia de mayor a menor (igual que la macro `ImprimirTareasPorUsuario`).
+3. **Cierre del día**: se marca cada tarea como Completada o Cancelada (con motivo) y se guarda
+   en la hoja `Base_Datos` de Google Sheets (macro `GuardarCierreEnBaseDatos`).
+
+La pestaña **KPIs de cumplimiento** muestra total de tareas, completadas, canceladas,
+% de cancelación, destino con más cancelaciones, ranking de motivos y de destinos,
+tendencia diaria y cumplimiento por operario (macro `ActualizarKPIsCancelaciones`).
 
 ## Usarla en tu computador
 
@@ -17,6 +23,23 @@ python3 -m venv .venv
 ```
 
 Se abre en http://localhost:8501.
+
+## Conectar Google Sheets (para guardar los cierres)
+
+Sin esta configuración la app funciona en **modo prueba** y guarda en `datos/cierres.csv`,
+que en Streamlit Cloud se borra al reiniciar.
+
+1. Crea una hoja de cálculo en Google Drive (ej. "Reabasto - Base de datos") y copia su URL.
+2. Entra a https://console.cloud.google.com, crea un proyecto y activa **Google Sheets API**
+   (APIs y servicios → Biblioteca).
+3. En **IAM y administración → Cuentas de servicio**, crea una cuenta de servicio.
+   En su pestaña **Claves** → Agregar clave → JSON. Se descarga un archivo `.json`.
+4. Abre la hoja de cálculo → **Compartir** → pega el `client_email` de la cuenta de servicio
+   con permiso de **Editor**.
+5. Copia `.streamlit/secrets.toml.example` como `.streamlit/secrets.toml` y llénalo con la URL
+   y los datos del `.json`. En Streamlit Cloud pega lo mismo en **Settings → Secrets**.
+
+La app crea sola la pestaña `Base_Datos` con sus encabezados la primera vez que guarda.
 
 ## Publicarla en Streamlit Community Cloud
 

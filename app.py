@@ -2,6 +2,8 @@
 
 Paso 1 (ImportarYFormatearTabla): sube Cola_de_trabajos.csv, filtra y limpia.
 Paso 2 (ImprimirTareasPorUsuario): un botón que imprime una hoja de ruta por operario.
+Paso 3 (GuardarCierreEnBaseDatos): marca completadas/canceladas y guarda el cierre.
+KPIs (ActualizarKPIsCancelaciones): indicadores de cumplimiento y cancelación.
 """
 
 import html
@@ -10,10 +12,13 @@ import re
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 from openpyxl.styles import Alignment
 from openpyxl.worksheet.table import Table, TableStyleInfo
+
+import cierres
 
 
 OPERACION = "Reabast. de cajas"
@@ -167,6 +172,8 @@ def boton_imprimir(grupos: dict[str, pd.DataFrame]) -> str:
 
 
 # ---------------------------------------------------------------- Interfaz
+VERDE = "#00a650"
+
 ESTILO = """
 <style>
   .block-container { padding-top: 2rem; max-width: 1200px; }
@@ -212,15 +219,225 @@ ESTILO = """
   }
   div[data-testid="stDownloadButton"] button:hover { background: #00a650; color: #fff; }
 
+  div[data-testid="stButton"] button[kind="primary"] {
+    font-size: 1.2rem; font-weight: 800; padding: .9rem 2rem; border-radius: 12px;
+    border-bottom: 4px solid #111;
+  }
+  button[data-baseweb="tab"] p { font-size: 1.1rem; font-weight: 700; }
   .pie { text-align: center; color: #888; font-size: .85rem; margin-top: 40px; }
 </style>
 """
 
 
-def titulo_paso(numero: int, titulo: str, ayuda: str) -> None:
+def titulo_paso(numero, titulo: str, ayuda: str) -> None:
     st.markdown(f'<div class="paso"><div class="num">{numero}</div>'
                 f'<div><h3>{titulo}</h3><span>{ayuda}</span></div></div>',
                 unsafe_allow_html=True)
+
+
+def pct(v: float) -> str:
+    return f"{v:.1%}".replace(".", ",")
+
+
+def operacion_del_dia() -> None:
+    with st.container(border=True):
+        titulo_paso(1, "Importar cola de trabajos",
+                    "Sube el archivo Cola_de_trabajos.csv exportado del sistema.")
+        archivo = st.file_uploader("Selecciona Cola_de_trabajos.csv", type="csv",
+                                   label_visibility="collapsed")
+        if archivo is None:
+            st.info("📂 Arrastra el CSV aquí o haz clic en **Browse files** para empezar.")
+            return
+        try:
+            tabla = limpiar_csv(archivo)
+        except Exception as e:  # noqa: BLE001 - mostrar cualquier problema del CSV al usuario
+            st.error(f"No se pudo procesar el archivo: {e}")
+            return
+
+        grupos = tareas_por_usuario(tabla)
+        c1, c2, c3 = st.columns(3)
+        c1.metric("📦 Tareas de reabasto", len(tabla))
+        c2.metric("👷 Operarios asignados", len(grupos))
+        c3.metric("🏷️ Artículos distintos", tabla["Artículo"].nunique())
+
+        st.dataframe(tabla, hide_index=True, width="stretch")
+        st.download_button("⬇️ Descargar tabla en Excel", excel_tabla(tabla),
+                           file_name="Cola_de_trabajos.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    with st.container(border=True):
+        titulo_paso(2, "Imprimir hojas de ruta",
+                    "Una hoja por operario, ordenada por secuencia. Elige la impresora al tocar el botón.")
+        if not grupos:
+            st.warning("No hay tareas con 'Usuario asignado' para imprimir.")
+        else:
+            st.iframe(boton_imprimir(grupos), height=180)
+
+    with st.container(border=True):
+        titulo_paso(3, "Cierre del día",
+                    "Al terminar el turno, marca qué tareas se cancelaron y por qué. Luego guarda.")
+        cierre_del_dia(tabla, f"{archivo.name}-{archivo.size}")
+
+
+def cierre_del_dia(tabla: pd.DataFrame, clave: str) -> None:
+    if not len(tabla):
+        st.info("No hay tareas para cerrar.")
+        return
+    if st.session_state.get("cierre_guardado") == clave:
+        st.success(f"✅ Cierre del {hoy():%d/%m/%Y} guardado. Revisa los resultados en la pestaña "
+                   "**📊 KPIs de cumplimiento**.")
+        return
+
+    base = tabla.drop(columns="Secuencia").assign(**{"Estado Final": "Completada",
+                                                    "Motivo Cancelación": None})
+    editado = st.data_editor(
+        base, key=f"editor-{clave}", hide_index=True, width="stretch",
+        disabled=[c for c in base.columns if c not in ("Estado Final", "Motivo Cancelación")],
+        column_config={
+            "Estado Final": st.column_config.SelectboxColumn(
+                "Estado Final ✏️", options=cierres.ESTADOS, required=True),
+            "Motivo Cancelación": st.column_config.SelectboxColumn(
+                "Motivo Cancelación ✏️", options=cierres.MOTIVOS, width="medium",
+                help="Obligatorio si la tarea quedó Cancelada"),
+        })
+
+    n_cancel = int((editado["Estado Final"] == "Cancelada").sum())
+    st.markdown(f"**{len(editado) - n_cancel}** completadas · **{n_cancel}** canceladas")
+
+    faltan = cierres.faltan_motivos(editado)
+    if len(faltan):
+        lista = "\n".join(f"- {r['Usuario asignado']} · {r['Artículo']} ({r['Destino']})"
+                          for _, r in faltan.iterrows())
+        st.error(f"Estas tareas están **Canceladas** pero no tienen motivo:\n{lista}")
+
+    try:
+        ya_hoy = int((cierres.leer_base()["Fecha"] == hoy().isoformat()).sum())
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo conectar con la base de datos: {e}")
+        return
+    if ya_hoy:
+        st.warning(f"⚠️ Ya hay {ya_hoy} tareas guardadas con fecha de hoy. Si guardas de nuevo "
+                   "se sumarán (revisa que no sea el mismo cierre dos veces).")
+
+    revisado = st.checkbox("Confirmo que ya revisé todas las hojas impresas")
+    if st.button(f"💾  GUARDAR CIERRE · {len(editado)} tareas · {hoy():%d/%m/%Y}", type="primary",
+                 disabled=not revisado or len(faltan) > 0):
+        try:
+            with st.spinner("Guardando…"):
+                cierres.guardar(cierres.armar_registros(editado, hoy()))
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo guardar: {e}")
+            return
+        st.session_state["cierre_guardado"] = clave
+        st.rerun()
+
+
+def grafico_motivos(motivos: pd.DataFrame) -> alt.Chart:
+    base = alt.Chart(motivos).encode(
+        y=alt.Y("Motivo Cancelación:N", sort="-x", title=None,
+                axis=alt.Axis(labelLimit=260, labelFontSize=13, ticks=False, domain=False)),
+        x=alt.X("Cantidad:Q", title=None, axis=alt.Axis(tickMinStep=1, grid=True,
+                                                         gridColor="#eeeeee", domain=False)),
+        tooltip=[alt.Tooltip("Motivo Cancelación:N", title="Motivo"),
+                 alt.Tooltip("Cantidad:Q"),
+                 alt.Tooltip("% del total cancelado:Q", format=".1%")],
+    )
+    barras = base.mark_bar(color=VERDE, cornerRadiusEnd=4, height={"band": 0.6})
+    etiquetas = base.mark_text(align="left", dx=6, color="#111", fontSize=13,
+                               fontWeight="bold").encode(text="Cantidad:Q")
+    return (barras + etiquetas).properties(height=max(160, 52 * len(motivos)))
+
+
+def grafico_tendencia(por_dia: pd.DataFrame) -> alt.Chart:
+    datos = por_dia.assign(Fecha=pd.to_datetime(por_dia["Fecha"]))
+    base = alt.Chart(datos).encode(
+        x=alt.X("Fecha:T", title=None, axis=alt.Axis(format="%d/%m", grid=False, tickCount="day")),
+        y=alt.Y("% cancelación:Q", title=None,
+                axis=alt.Axis(format=".0%", gridColor="#eeeeee", domain=False)),
+        tooltip=[alt.Tooltip("Fecha:T", format="%d/%m/%Y"),
+                 alt.Tooltip("Tareas:Q"), alt.Tooltip("Canceladas:Q"),
+                 alt.Tooltip("% cancelación:Q", format=".1%")],
+    )
+    linea = base.mark_line(color=VERDE, strokeWidth=2)
+    puntos = base.mark_point(color=VERDE, filled=True, size=90, stroke="white", strokeWidth=2)
+    return (linea + puntos).properties(height=260)
+
+
+def pantalla_kpis() -> None:
+    if not cierres.usa_google():
+        st.warning("🧪 **Modo prueba:** la app no tiene configurado Google Sheets, así que los "
+                   "cierres se guardan en un archivo local. En Streamlit Cloud ese archivo se "
+                   "borra al reiniciar. Revisa el README para conectar Google Sheets.")
+    try:
+        bd = cierres.leer_base()
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo leer la base de datos: {e}")
+        return
+    if bd.empty:
+        st.info("Aún no hay cierres guardados. Haz el primero en **📋 Operación del día → paso 3**.")
+        return
+
+    fechas = pd.to_datetime(bd["Fecha"], errors="coerce").dt.date
+    f1, f2, f3 = st.columns([1.2, 2, 0.6], vertical_alignment="bottom")
+    rango = f1.date_input("Período", value=(fechas.min(), fechas.max()),
+                          min_value=fechas.min(), max_value=fechas.max(), format="DD/MM/YYYY")
+    operarios = f2.multiselect("Operarios", sorted(bd["Usuario asignado"].unique()),
+                               placeholder="Todos los operarios")
+    if f3.button("🔄 Actualizar", width="stretch"):
+        cierres.leer_base.clear()
+        st.rerun()
+
+    desde, hasta = (rango if len(rango) == 2 else (rango[0], rango[0]))
+    filtro = (fechas >= desde) & (fechas <= hasta)
+    if operarios:
+        filtro &= bd["Usuario asignado"].isin(operarios)
+    datos = bd[filtro]
+    if datos.empty:
+        st.info("No hay registros para ese filtro.")
+        return
+    k = cierres.calcular_kpis(datos)
+
+    c = st.columns(5)
+    c[0].metric("📋 Tareas registradas", k["total"])
+    c[1].metric("✅ Completadas", k["completadas"])
+    c[2].metric("❌ Canceladas", k["canceladas"])
+    c[3].metric("📉 % cancelación", pct(k["tasa"]))
+    c[4].metric("📍 Destino con más cancel.", k["destino_top"].split(" (")[0],
+                help=k["destino_top"])
+
+    izq, der = st.columns(2)
+    with izq.container(border=True):
+        st.markdown("#### Ranking de motivos de cancelación")
+        if k["canceladas"]:
+            st.altair_chart(grafico_motivos(k["motivos"]), width="stretch")
+        else:
+            st.success("Sin tareas canceladas en este período. 🎉")
+    with der.container(border=True):
+        st.markdown("#### Ubicaciones de destino más canceladas")
+        if k["canceladas"]:
+            st.dataframe(k["destinos"].head(10), hide_index=True, width="stretch",
+                         column_config={"% del total cancelado": st.column_config.ProgressColumn(
+                             format="percent", min_value=0, max_value=1)})
+        else:
+            st.success("Sin destinos cancelados en este período.")
+
+    if len(k["por_dia"]) > 1:
+        with st.container(border=True):
+            st.markdown("#### % de cancelación por día")
+            st.altair_chart(grafico_tendencia(k["por_dia"]), width="stretch")
+
+    with st.container(border=True):
+        st.markdown("#### Cumplimiento por operario")
+        st.dataframe(k["por_operario"], hide_index=True, width="stretch",
+                     column_config={"% cancelación": st.column_config.ProgressColumn(
+                         format="percent", min_value=0, max_value=1)})
+
+    with st.expander(f"🗂️ Ver registros ({len(datos)})"):
+        vista = datos.assign(Fecha=pd.to_datetime(datos["Fecha"]).dt.strftime("%d/%m/%Y"))
+        st.dataframe(vista, hide_index=True, width="stretch")
+    st.download_button("⬇️ Descargar Base_Datos en Excel", cierres.excel_base(bd),
+                       file_name=f"Base_Datos_{hoy():%Y-%m-%d}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 st.set_page_config(page_title="Reabasto de cajas · CCU", page_icon="🚚", layout="wide")
@@ -230,46 +447,16 @@ st.markdown(f"""
   <div class="icono">🚚</div>
   <div>
     <h1>Reabasto de cajas</h1>
-    <p>Centro de distribución CCU · Hojas de ruta por operario</p>
+    <p>Centro de distribución CCU · Hojas de ruta y control de cumplimiento</p>
   </div>
   <div class="fecha"><small>Hoy</small>{hoy():%d/%m/%Y}</div>
 </div>
 """, unsafe_allow_html=True)
 
-with st.container(border=True):
-    titulo_paso(1, "Importar cola de trabajos",
-                "Sube el archivo Cola_de_trabajos.csv exportado del sistema.")
-    archivo = st.file_uploader("Selecciona Cola_de_trabajos.csv", type="csv",
-                               label_visibility="collapsed")
-
-    if archivo is None:
-        st.info("📂 Arrastra el CSV aquí o haz clic en **Browse files** para empezar.")
-        st.stop()
-
-    try:
-        tabla = limpiar_csv(archivo)
-    except Exception as e:  # noqa: BLE001 - mostrar cualquier problema del CSV al usuario
-        st.error(f"No se pudo procesar el archivo: {e}")
-        st.stop()
-
-    grupos = tareas_por_usuario(tabla)
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("📦 Tareas de reabasto", len(tabla))
-    c2.metric("👷 Operarios asignados", len(grupos))
-    c3.metric("🏷️ Artículos distintos", tabla["Artículo"].nunique())
-
-    st.dataframe(tabla, hide_index=True, width="stretch")
-    st.download_button("⬇️ Descargar tabla en Excel", excel_tabla(tabla),
-                       file_name="Cola_de_trabajos.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-with st.container(border=True):
-    titulo_paso(2, "Imprimir hojas de ruta",
-                "Una hoja por operario, ordenada por secuencia. Elige la impresora al tocar el botón.")
-    if not grupos:
-        st.warning("No hay tareas con 'Usuario asignado' para imprimir.")
-    else:
-        st.iframe(boton_imprimir(grupos), height=180)
+tab_operacion, tab_kpis = st.tabs(["📋 Operación del día", "📊 KPIs de cumplimiento"])
+with tab_operacion:
+    operacion_del_dia()
+with tab_kpis:
+    pantalla_kpis()
 
 st.markdown('<div class="pie">Reabasto de cajas · CCU</div>', unsafe_allow_html=True)
