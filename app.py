@@ -224,6 +224,10 @@ ESTILO = """
     border-bottom: 4px solid #111;
   }
   button[data-baseweb="tab"] p { font-size: 1.1rem; font-weight: 700; }
+  .resumen { display: flex; gap: 10px; margin: 10px 0 6px; }
+  .resumen span { padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: .95rem; }
+  .resumen .ok { background: #e6f6ed; color: #0b5a2c; border: 1px solid #b7e4c9; }
+  .resumen .no { background: #111; color: #fff; }
   .pie { text-align: center; color: #888; font-size: .85rem; margin-top: 40px; }
 </style>
 """
@@ -279,6 +283,25 @@ def operacion_del_dia() -> None:
         cierre_del_dia(tabla, f"{archivo.name}-{archivo.size}")
 
 
+COMPLETADA, CANCELADA = "✅ Completada", "❌ Cancelada"
+ESTADO_UI = {COMPLETADA: "Completada", CANCELADA: "Cancelada"}
+
+
+def filtrar(df: pd.DataFrame, buscar: str, operario: str, solo_cancel: bool) -> pd.Series:
+    """Filas que coinciden con el buscador (artículo, origen o destino) y los filtros."""
+    mascara = pd.Series(True, index=df.index)
+    texto = buscar.strip().lower()
+    if texto:
+        mascara &= (df["Artículo"].str.lower().str.contains(texto, regex=False)
+                    | df["Origen"].str.lower().str.contains(texto, regex=False)
+                    | df["Destino"].str.lower().str.contains(texto, regex=False))
+    if operario != "Todos":
+        mascara &= df["Usuario asignado"] == operario
+    if solo_cancel:
+        mascara &= df["Estado Final"] == CANCELADA
+    return mascara
+
+
 def cierre_del_dia(tabla: pd.DataFrame, clave: str) -> None:
     if not len(tabla):
         st.info("No hay tareas para cerrar.")
@@ -288,21 +311,63 @@ def cierre_del_dia(tabla: pd.DataFrame, clave: str) -> None:
                    "**📊 KPIs de cumplimiento**.")
         return
 
-    base = tabla.drop(columns="Secuencia").assign(**{"Estado Final": "Completada",
-                                                    "Motivo Cancelación": None})
-    editado = st.data_editor(
-        base, key=f"editor-{clave}", hide_index=True, width="stretch",
-        disabled=[c for c in base.columns if c not in ("Estado Final", "Motivo Cancelación")],
-        column_config={
-            "Estado Final": st.column_config.SelectboxColumn(
-                "Estado Final ✏️", options=cierres.ESTADOS, required=True),
-            "Motivo Cancelación": st.column_config.SelectboxColumn(
-                "Motivo Cancelación ✏️", options=cierres.MOTIVOS, width="medium",
-                help="Obligatorio si la tarea quedó Cancelada"),
-        })
+    # Copia completa con lo que se va marcando: así el buscador no borra cambios ya hechos.
+    sk = f"cierre-{clave}"
+    if sk not in st.session_state:
+        st.session_state[sk] = (tabla.drop(columns="Secuencia")
+                                .rename(columns={"Cantidad de recogida": "Cantidad"})
+                                .assign(**{"Estado Final": COMPLETADA, "Motivo Cancelación": None}))
+    maestro: pd.DataFrame = st.session_state[sk]
 
+    f1, f2, f3 = st.columns([2.2, 1.4, 0.9], vertical_alignment="bottom")
+    buscar = f1.text_input("🔎 Buscar", placeholder="Artículo, origen o destino…",
+                           key=f"buscar-{clave}")
+    operario = f2.selectbox("👷 Operario", ["Todos", *sorted(maestro["Usuario asignado"].unique())],
+                            key=f"operario-{clave}")
+    solo_cancel = f3.toggle("Solo canceladas", key=f"solo-{clave}")
+
+    vista = maestro[filtrar(maestro, buscar, operario, solo_cancel)]
+    editor_key = f"editor-{clave}-{buscar}-{operario}-{solo_cancel}"
+
+    def aplicar_cambios() -> None:
+        for pos, valores in st.session_state[editor_key]["edited_rows"].items():
+            fila = vista.index[int(pos)]
+            for col, valor in valores.items():
+                maestro.at[fila, col] = valor
+            if maestro.at[fila, "Estado Final"] != CANCELADA:
+                maestro.at[fila, "Motivo Cancelación"] = None
+
+    if vista.empty:
+        st.info("Ninguna tarea coincide con la búsqueda.")
+    else:
+        orden = ["Estado Final", "Motivo Cancelación", "Artículo", "Descripción", "Origen",
+                 "Destino", "Cantidad", "Usuario asignado"]
+        st.data_editor(
+            vista, key=editor_key, on_change=aplicar_cambios, hide_index=True, width="stretch",
+            height=min(38 + 35 * len(vista), 560), column_order=orden,
+            disabled=[c for c in vista.columns if c not in ("Estado Final", "Motivo Cancelación")],
+            column_config={
+                "Estado Final": st.column_config.SelectboxColumn(
+                    "Estado ✏️", options=list(ESTADO_UI), required=True, width="small"),
+                "Motivo Cancelación": st.column_config.SelectboxColumn(
+                    "Motivo de cancelación ✏️", options=cierres.MOTIVOS, width="medium",
+                    help="Obligatorio si la tarea quedó Cancelada"),
+                "Artículo": st.column_config.TextColumn("Artículo", width="small"),
+                "Descripción": st.column_config.TextColumn("Descripción", width="large"),
+                "Origen": st.column_config.TextColumn("Origen", width="small"),
+                "Destino": st.column_config.TextColumn("Destino", width="small"),
+                "Cantidad": st.column_config.TextColumn("Cant.", width="small"),
+                "Usuario asignado": st.column_config.TextColumn("Operario", width="medium"),
+            })
+        if len(vista) < len(maestro):
+            st.caption(f"Mostrando {len(vista)} de {len(maestro)} tareas. Los cambios se guardan "
+                       "aunque cambies la búsqueda.")
+
+    editado = maestro.rename(columns={"Cantidad": "Cantidad de recogida"}).assign(
+        **{"Estado Final": maestro["Estado Final"].map(ESTADO_UI)})
     n_cancel = int((editado["Estado Final"] == "Cancelada").sum())
-    st.markdown(f"**{len(editado) - n_cancel}** completadas · **{n_cancel}** canceladas")
+    st.markdown(f'<div class="resumen"><span class="ok">✅ {len(editado) - n_cancel} completadas</span>'
+                f'<span class="no">❌ {n_cancel} canceladas</span></div>', unsafe_allow_html=True)
 
     faltan = cierres.faltan_motivos(editado)
     if len(faltan):
