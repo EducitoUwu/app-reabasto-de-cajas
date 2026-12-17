@@ -42,6 +42,16 @@ def _hoja_google():
     return hoja
 
 
+def url_base() -> str | None:
+    """Enlace a la pestaña Base_Datos de la hoja de Google (None si no hay Google configurado)."""
+    if not usa_google():
+        return None
+    try:
+        return _hoja_google().url  # incluye #gid=… de la pestaña Base_Datos
+    except Exception:  # noqa: BLE001 - si falla la conexión, al menos abrir el documento
+        return st.secrets["gsheets"]["url"]
+
+
 @st.cache_data(ttl=60, show_spinner="Leyendo base de datos…")
 def leer_base() -> pd.DataFrame:
     """Todos los cierres guardados, como texto (Fecha en formato AAAA-MM-DD)."""

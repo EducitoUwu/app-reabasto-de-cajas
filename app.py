@@ -284,6 +284,7 @@ def operacion_del_dia() -> None:
 
 
 COMPLETADA, CANCELADA = "✅ Completada", "❌ Cancelada"
+SIN_MOTIVO = "—"  # se muestra en vez de una celda vacía ("None")
 ESTADO_UI = {COMPLETADA: "Completada", CANCELADA: "Cancelada"}
 
 
@@ -316,7 +317,7 @@ def cierre_del_dia(tabla: pd.DataFrame, clave: str) -> None:
     if sk not in st.session_state:
         st.session_state[sk] = (tabla.drop(columns="Secuencia")
                                 .rename(columns={"Cantidad de recogida": "Cantidad"})
-                                .assign(**{"Estado Final": COMPLETADA, "Motivo Cancelación": None}))
+                                .assign(**{"Estado Final": COMPLETADA, "Motivo Cancelación": SIN_MOTIVO}))
     maestro: pd.DataFrame = st.session_state[sk]
 
     f1, f2, f3 = st.columns([2.2, 1.4, 0.9], vertical_alignment="bottom")
@@ -334,8 +335,8 @@ def cierre_del_dia(tabla: pd.DataFrame, clave: str) -> None:
             fila = vista.index[int(pos)]
             for col, valor in valores.items():
                 maestro.at[fila, col] = valor
-            if maestro.at[fila, "Estado Final"] != CANCELADA:
-                maestro.at[fila, "Motivo Cancelación"] = None
+            if maestro.at[fila, "Estado Final"] != CANCELADA or maestro.at[fila, "Motivo Cancelación"] is None:
+                maestro.at[fila, "Motivo Cancelación"] = SIN_MOTIVO
 
     if vista.empty:
         st.info("Ninguna tarea coincide con la búsqueda.")
@@ -348,23 +349,24 @@ def cierre_del_dia(tabla: pd.DataFrame, clave: str) -> None:
             disabled=[c for c in vista.columns if c not in ("Estado Final", "Motivo Cancelación")],
             column_config={
                 "Estado Final": st.column_config.SelectboxColumn(
-                    "Estado ✏️", options=list(ESTADO_UI), required=True, width="small"),
+                    "Estado ✏️", options=list(ESTADO_UI), required=True, width=145),
                 "Motivo Cancelación": st.column_config.SelectboxColumn(
-                    "Motivo de cancelación ✏️", options=cierres.MOTIVOS, width="medium",
+                    "Motivo de cancelación ✏️", options=[SIN_MOTIVO, *cierres.MOTIVOS], width=235,
                     help="Obligatorio si la tarea quedó Cancelada"),
-                "Artículo": st.column_config.TextColumn("Artículo", width="small"),
-                "Descripción": st.column_config.TextColumn("Descripción", width="large"),
-                "Origen": st.column_config.TextColumn("Origen", width="small"),
-                "Destino": st.column_config.TextColumn("Destino", width="small"),
-                "Cantidad": st.column_config.TextColumn("Cant.", width="small"),
-                "Usuario asignado": st.column_config.TextColumn("Operario", width="medium"),
+                "Artículo": st.column_config.TextColumn("Artículo", width=95),
+                "Descripción": st.column_config.TextColumn("Descripción", width=270),
+                "Origen": st.column_config.TextColumn("Origen", width=100),
+                "Destino": st.column_config.TextColumn("Destino", width=105),
+                "Cantidad": st.column_config.TextColumn("Cant.", width=65),
+                "Usuario asignado": st.column_config.TextColumn("Operario", width=160),
             })
         if len(vista) < len(maestro):
             st.caption(f"Mostrando {len(vista)} de {len(maestro)} tareas. Los cambios se guardan "
                        "aunque cambies la búsqueda.")
 
     editado = maestro.rename(columns={"Cantidad": "Cantidad de recogida"}).assign(
-        **{"Estado Final": maestro["Estado Final"].map(ESTADO_UI)})
+        **{"Estado Final": maestro["Estado Final"].map(ESTADO_UI),
+           "Motivo Cancelación": maestro["Motivo Cancelación"].replace(SIN_MOTIVO, "")})
     n_cancel = int((editado["Estado Final"] == "Cancelada").sum())
     st.markdown(f'<div class="resumen"><span class="ok">✅ {len(editado) - n_cancel} completadas</span>'
                 f'<span class="no">❌ {n_cancel} canceladas</span></div>', unsafe_allow_html=True)
@@ -433,6 +435,11 @@ def pantalla_kpis() -> None:
         st.warning("🧪 **Modo prueba:** la app no tiene configurado Google Sheets, así que los "
                    "cierres se guardan en un archivo local. En Streamlit Cloud ese archivo se "
                    "borra al reiniciar. Revisa el README para conectar Google Sheets.")
+    else:
+        texto, boton = st.columns([3, 1.4], vertical_alignment="center")
+        texto.markdown("Los cierres se guardan en Google Sheets, en la pestaña **Base_Datos**.")
+        boton.link_button("📄 Abrir base de datos", cierres.url_base(), type="primary",
+                          width="stretch")
     try:
         bd = cierres.leer_base()
     except Exception as e:  # noqa: BLE001
@@ -462,13 +469,11 @@ def pantalla_kpis() -> None:
         return
     k = cierres.calcular_kpis(datos)
 
-    c = st.columns(5)
+    c = st.columns(4)
     c[0].metric("📋 Tareas registradas", k["total"])
     c[1].metric("✅ Completadas", k["completadas"])
     c[2].metric("❌ Canceladas", k["canceladas"])
     c[3].metric("📉 % cancelación", pct(k["tasa"]))
-    c[4].metric("📍 Destino con más cancel.", k["destino_top"].split(" (")[0],
-                help=k["destino_top"])
 
     izq, der = st.columns(2)
     with izq.container(border=True):
@@ -479,6 +484,8 @@ def pantalla_kpis() -> None:
             st.success("Sin tareas canceladas en este período. 🎉")
     with der.container(border=True):
         st.markdown("#### Ubicaciones de destino más canceladas")
+        if k["canceladas"]:
+            st.markdown(f"📍 Destino con más cancelaciones: **{k['destino_top']}**")
         if k["canceladas"]:
             st.dataframe(k["destinos"].head(10), hide_index=True, width="stretch",
                          column_config={"% del total cancelado": st.column_config.ProgressColumn(
